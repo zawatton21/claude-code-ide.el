@@ -194,6 +194,7 @@ This allows you to refine Claude's suggestions before they're applied, ensuring 
 | ~claude-code-ide-debug~                         | Enable debug logging                        | ~nil~                                  |
 | ~claude-code-ide-terminal-backend~              | Terminal backend (=vterm=, =eat=, or =none=) | ~'vterm~                               |
 | ~claude-code-ide-headless-copy-to-kill-ring~    | Copy headless launch command to kill-ring   | ~t~                                    |
+| ~claude-code-ide-headless-shell-style~          | Override headless shell style (=posix=/=cmd=/=powershell=) | ~nil~ (auto-detect) |
 | ~claude-code-ide-vterm-anti-flicker~            | Enable vterm flicker reduction              | ~t~                                    |
 | ~claude-code-ide-vterm-render-delay~            | vterm render batching delay (seconds)       | ~0.005~                                |
 | ~claude-code-ide-terminal-initialization-delay~ | Initialization delay for terminals          | ~0.1~                                  |
@@ -294,6 +295,18 @@ By default, the launch command is copied to the kill-ring. Disable that behaviou
 #+begin_src emacs-lisp
 (setq claude-code-ide-headless-copy-to-kill-ring nil)
 #+end_src
+
+The instructions buffer always shows the launch command in three forms — POSIX (=bash= / =zsh= / =fish= / =sh=), Windows =cmd.exe=, and PowerShell — so you can pick whichever matches your external terminal. By default the kill-ring receives the form auto-detected from =system-type= (=cmd= on Windows native, =posix= elsewhere), but you can force a specific form:
+
+#+begin_src emacs-lisp
+;; Always copy the PowerShell form regardless of platform
+(setq claude-code-ide-headless-shell-style 'powershell)
+
+;; Or force POSIX even on Windows (e.g., if you run claude inside WSL or Git Bash)
+(setq claude-code-ide-headless-shell-style 'posix)
+#+end_src
+
+The PowerShell form wraps the =cmd.exe= form in =cmd /c '...'=. This is intentional: the =claude= command line embeds JSON-style =\"escaped\"= arguments that depend on POSIX/=cmd.exe= double-quote semantics, which PowerShell does not implement natively. Delegating to a =cmd.exe= subshell from PowerShell is the most reliable workaround. The wrapper is safe as long as the =claude= command line itself contains no single quotes (which is currently the case).
 
 **** Flicker-Free Renderer (Experimental)
 
