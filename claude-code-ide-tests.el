@@ -511,6 +511,155 @@ have completed before cleanup.  Waits up to 5 seconds."
             (should (processp (cdr result)))
             (should (bufferp mock-eat-buffer))))))))
 
+;;; Tests for the `none' (headless / external-terminal) backend
+
+(ert-deftest claude-code-ide-test-terminal-backend-selection-none ()
+  "Test that the `none' backend is recognized and ensure-backend succeeds."
+  (let ((claude-code-ide-terminal-backend 'none))
+    (should (eq claude-code-ide-terminal-backend 'none))
+    ;; ensure-backend must not signal for headless mode and must not
+    ;; require any third-party Elisp package.
+    (should (null (claude-code-ide--terminal-ensure-backend)))))
+
+(ert-deftest claude-code-ide-test-terminal-send-none-errors ()
+  "Test that send wrappers refuse to act in headless mode.
+In `none' mode the user is typing in an external terminal, so any
+attempt to push input through Emacs is a usage error."
+  (let ((claude-code-ide-terminal-backend 'none))
+    (should-error (claude-code-ide--terminal-send-string "x")
+                  :type 'user-error)
+    (should-error (claude-code-ide--terminal-send-escape)
+                  :type 'user-error)
+    (should-error (claude-code-ide--terminal-send-return)
+                  :type 'user-error)))
+
+(ert-deftest claude-code-ide-test-terminal-keybindings-none-noop ()
+  "Test that keybinding setup is a no-op in headless mode."
+  (let ((claude-code-ide-terminal-backend 'none))
+    (with-temp-buffer
+      ;; Should not signal and should not modify the keymap.
+      (should (null (claude-code-ide--setup-terminal-keybindings))))))
+
+(ert-deftest claude-code-ide-test-terminal-resize-handler-none ()
+  "Test that the resize handler is `ignore' in headless mode."
+  (let ((claude-code-ide-terminal-backend 'none))
+    (should (eq (claude-code-ide--terminal-resize-handler) #'ignore))
+    (should (null (claude-code-ide--terminal-scroll-mode-active-p)))))
+
+(ert-deftest claude-code-ide-test-detect-shell-style ()
+  "Test platform-aware shell-style detection."
+  (cl-letf (((symbol-value 'system-type) 'windows-nt))
+    (should (eq (claude-code-ide--detect-shell-style) 'cmd)))
+  (cl-letf (((symbol-value 'system-type) 'gnu/linux))
+    (should (eq (claude-code-ide--detect-shell-style) 'posix)))
+  (cl-letf (((symbol-value 'system-type) 'darwin))
+    (should (eq (claude-code-ide--detect-shell-style) 'posix))))
+
+(ert-deftest claude-code-ide-test-format-headless-export-command-posix ()
+  "Test POSIX-shell formatting of the headless launch command."
+  (let ((cmd (claude-code-ide--format-headless-export-command
+              "claude --foo"
+              '("CLAUDE_CODE_SSE_PORT=12345"
+                "TERM_PROGRAM=emacs"
+                "FORCE_CODE_TERMINAL=true")
+              'posix)))
+    (should (string-match-p "export CLAUDE_CODE_SSE_PORT=12345" cmd))
+    (should (string-match-p "export TERM_PROGRAM=emacs" cmd))
+    (should (string-match-p "export FORCE_CODE_TERMINAL=true" cmd))
+    (should (string-match-p " && " cmd))
+    ;; The claude command must come last.
+    (should (string-suffix-p "claude --foo" cmd))))
+
+(ert-deftest claude-code-ide-test-format-headless-export-command-cmd ()
+  "Test Windows cmd.exe formatting of the headless launch command."
+  (let ((cmd (claude-code-ide--format-headless-export-command
+              "claude --foo"
+              '("CLAUDE_CODE_SSE_PORT=12345"
+                "TERM_PROGRAM=emacs"
+                "FORCE_CODE_TERMINAL=true")
+              'cmd)))
+    (should (string-match-p "set \"CLAUDE_CODE_SSE_PORT=12345\"" cmd))
+    (should (string-match-p "set \"TERM_PROGRAM=emacs\"" cmd))
+    (should (string-match-p "set \"FORCE_CODE_TERMINAL=true\"" cmd))
+    (should (string-match-p " && " cmd))
+    (should (string-suffix-p "claude --foo" cmd))))
+
+(ert-deftest claude-code-ide-test-format-headless-export-command-rejects-unknown ()
+  "Test that an unknown shell-style argument signals an error."
+  (should-error
+   (claude-code-ide--format-headless-export-command "claude" '("X=1") 'fish-only)))
+
+(ert-deftest claude-code-ide-test-create-headless-session ()
+  "Test that headless session creation produces (buffer . nil) and
+populates both the buffer and the kill-ring."
+  (let ((kill-ring nil)
+        (claude-code-ide-headless-copy-to-kill-ring t)
+        (buffer-name "*test-headless-session*"))
+    (unwind-protect
+        (let ((result (claude-code-ide--create-headless-session
+                       buffer-name "/tmp/test-project" 9999
+                       "claude --resume"
+                       '("CLAUDE_CODE_SSE_PORT=9999"
+                         "TERM_PROGRAM=emacs"
+                         "FORCE_CODE_TERMINAL=true"))))
+          ;; Returns (buffer . nil)
+          (should (consp result))
+          (should (bufferp (car result)))
+          (should (null (cdr result)))
+          ;; Buffer is alive, named correctly, read-only.
+          (with-current-buffer (car result)
+            (should (equal (buffer-name) buffer-name))
+            (should buffer-read-only)
+            (should (equal default-directory "/tmp/test-project"))
+            ;; Buffer must mention the port and the command.
+            (should (string-match-p "9999" (buffer-string)))
+            (should (string-match-p "claude --resume" (buffer-string)))
+            (should (string-match-p "/tmp/test-project" (buffer-string))))
+          ;; The platform-appropriate command must be in the kill-ring.
+          (should (= 1 (length kill-ring)))
+          (should (string-match-p "CLAUDE_CODE_SSE_PORT=9999" (car kill-ring)))
+          (should (string-suffix-p "claude --resume" (car kill-ring))))
+      (when (get-buffer buffer-name)
+        (let ((kill-buffer-query-functions nil))
+          (kill-buffer buffer-name))))))
+
+(ert-deftest claude-code-ide-test-create-headless-session-no-kill-ring ()
+  "Test that the kill-ring is left untouched when the option is nil."
+  (let ((kill-ring nil)
+        (claude-code-ide-headless-copy-to-kill-ring nil)
+        (buffer-name "*test-headless-session-no-kr*"))
+    (unwind-protect
+        (progn
+          (claude-code-ide--create-headless-session
+           buffer-name "/tmp" 9999 "claude" '("CLAUDE_CODE_SSE_PORT=9999"))
+          (should (null kill-ring)))
+      (when (get-buffer buffer-name)
+        (let ((kill-buffer-query-functions nil))
+          (kill-buffer buffer-name))))))
+
+(ert-deftest claude-code-ide-test-terminal-session-creation-none ()
+  "Test that `--create-terminal-session' dispatches to headless mode
+when the backend is `none' and returns (buffer . nil) without
+spawning a process."
+  (let ((kill-ring nil)
+        (claude-code-ide-headless-copy-to-kill-ring t)
+        (claude-code-ide-terminal-backend 'none)
+        (buffer-name "*test-cts-none*"))
+    (cl-letf (((symbol-function 'claude-code-ide--build-claude-command)
+               (lambda (&rest _) "claude")))
+      (unwind-protect
+          (let ((result (claude-code-ide--create-terminal-session
+                         buffer-name "/tmp" 12345 nil nil "test-session")))
+            (should (consp result))
+            (should (bufferp (car result)))
+            ;; Critical: no process is spawned in headless mode.
+            (should (null (cdr result)))
+            (should (string-match-p "12345" (with-current-buffer (car result)
+                                              (buffer-string)))))
+        (when (get-buffer buffer-name)
+          (let ((kill-buffer-query-functions nil))
+            (kill-buffer buffer-name)))))))
+
 (ert-deftest claude-code-ide-test-vterm-smart-renderer-passthrough ()
   "Test that vterm smart renderer passes through normal text immediately."
   (let ((orig-fun-called nil)
