@@ -584,10 +584,90 @@ attempt to push input through Emacs is a usage error."
     (should (string-match-p " && " cmd))
     (should (string-suffix-p "claude --foo" cmd))))
 
+(ert-deftest claude-code-ide-test-format-headless-export-command-powershell ()
+  "Test PowerShell formatting wraps the cmd.exe form in `cmd /c \\='...\\=''.
+The PowerShell wrapper must:
+- start with `cmd /c '\\=`,
+- end with a closing single quote,
+- contain the cmd.exe form verbatim inside the wrapper,
+- preserve the embedded JSON-style \\\"escapes\\\" so that cmd.exe can
+  reparse them correctly when the user pastes the line."
+  (let* ((env-vars '("CLAUDE_CODE_SSE_PORT=12345"
+                     "TERM_PROGRAM=emacs"
+                     "FORCE_CODE_TERMINAL=true"))
+         (claude-cmd "claude --mcp-config \"{\\\"k\\\":1}\"")
+         (cmd  (claude-code-ide--format-headless-export-command
+                claude-cmd env-vars 'cmd))
+         (psh  (claude-code-ide--format-headless-export-command
+                claude-cmd env-vars 'powershell)))
+    (should (string-prefix-p "cmd /c '" psh))
+    (should (string-suffix-p "'" psh))
+    ;; The PowerShell wrapper must contain the cmd form verbatim.
+    (should (string-match-p (regexp-quote cmd) psh))
+    ;; The escaped JSON must survive the wrapping unchanged.
+    (should (string-match-p (regexp-quote "\"{\\\"k\\\":1}\"") psh))))
+
 (ert-deftest claude-code-ide-test-format-headless-export-command-rejects-unknown ()
   "Test that an unknown shell-style argument signals an error."
   (should-error
    (claude-code-ide--format-headless-export-command "claude" '("X=1") 'fish-only)))
+
+(ert-deftest claude-code-ide-test-detect-shell-style-override ()
+  "Test that `claude-code-ide-headless-shell-style' overrides auto-detection.
+When the customization is non-nil, `--detect-shell-style' must
+return its value verbatim regardless of `system-type'."
+  ;; Override forces value even on Windows.
+  (cl-letf (((symbol-value 'system-type) 'windows-nt))
+    (let ((claude-code-ide-headless-shell-style 'posix))
+      (should (eq (claude-code-ide--detect-shell-style) 'posix)))
+    (let ((claude-code-ide-headless-shell-style 'powershell))
+      (should (eq (claude-code-ide--detect-shell-style) 'powershell))))
+  ;; Override forces value on Linux too.
+  (cl-letf (((symbol-value 'system-type) 'gnu/linux))
+    (let ((claude-code-ide-headless-shell-style 'cmd))
+      (should (eq (claude-code-ide--detect-shell-style) 'cmd)))
+    (let ((claude-code-ide-headless-shell-style 'powershell))
+      (should (eq (claude-code-ide--detect-shell-style) 'powershell))))
+  ;; nil falls back to auto-detect.
+  (let ((claude-code-ide-headless-shell-style nil))
+    (cl-letf (((symbol-value 'system-type) 'windows-nt))
+      (should (eq (claude-code-ide--detect-shell-style) 'cmd)))
+    (cl-letf (((symbol-value 'system-type) 'darwin))
+      (should (eq (claude-code-ide--detect-shell-style) 'posix)))))
+
+(ert-deftest claude-code-ide-test-headless-instructions-includes-powershell ()
+  "Test that the instructions buffer mentions all three shell forms.
+Regardless of the chosen kill-ring style, the instructions buffer
+must always show POSIX, cmd.exe, and PowerShell forms so the user
+can pick whichever matches their external terminal."
+  (let* ((env-vars '("CLAUDE_CODE_SSE_PORT=9999"))
+         (text (claude-code-ide--format-headless-instructions
+                "/tmp/proj" 9999 "claude --foo" env-vars)))
+    (should (string-match-p "POSIX shells" text))
+    (should (string-match-p "Windows cmd.exe" text))
+    (should (string-match-p "PowerShell" text))
+    (should (string-match-p "export CLAUDE_CODE_SSE_PORT=9999" text))
+    (should (string-match-p "set \"CLAUDE_CODE_SSE_PORT=9999\"" text))
+    (should (string-match-p "cmd /c 'set \"CLAUDE_CODE_SSE_PORT=9999\"" text))))
+
+(ert-deftest claude-code-ide-test-create-headless-session-shell-style-override ()
+  "Test that the kill-ring receives the overridden shell style.
+When `claude-code-ide-headless-shell-style' is set, the kill-ring
+must receive the corresponding form rather than the auto-detected
+one."
+  (let ((kill-ring nil)
+        (claude-code-ide-headless-copy-to-kill-ring t)
+        (claude-code-ide-headless-shell-style 'powershell)
+        (buffer-name "*test-headless-pwsh*"))
+    (unwind-protect
+        (progn
+          (claude-code-ide--create-headless-session
+           buffer-name "/tmp" 9999 "claude --foo" '("CLAUDE_CODE_SSE_PORT=9999"))
+          (should (= 1 (length kill-ring)))
+          (should (string-prefix-p "cmd /c '" (car kill-ring))))
+      (when (get-buffer buffer-name)
+        (let ((kill-buffer-query-functions nil))
+          (kill-buffer buffer-name))))))
 
 (ert-deftest claude-code-ide-test-create-headless-session ()
   "Test that headless session creation produces (buffer . nil) and
