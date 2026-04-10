@@ -215,12 +215,37 @@ display-buffer behavior."
 
 (defcustom claude-code-ide-terminal-backend 'vterm
   "Terminal backend to use for Claude Code sessions.
-Can be either `vterm' or `eat'.  The vterm backend is the default
-and provides a fully-featured terminal emulator.  The eat backend
-is an alternative terminal emulator that may work better in some
-environments."
+Can be `vterm', `eat', or `none'.
+
+The vterm backend is the default and provides a fully-featured terminal
+emulator.  The eat backend is an alternative terminal emulator that may
+work better in some environments.  Both vterm and eat require pseudo
+terminal (PTY) support, which is unavailable on Windows native Emacs.
+
+The `none' backend (headless mode) does not spawn a terminal inside
+Emacs.  Instead, it starts the WebSocket MCP server, displays the
+required environment variables and command in a buffer, and copies a
+ready-to-paste command to the kill-ring.  The user runs `claude' in an
+external terminal of their choice (Windows Terminal, wezterm, iTerm,
+tmux pane, etc.) with these environment variables set.  Selection
+tracking, buffer tracking, ediff diffs, and the Emacs MCP tools (xref,
+imenu, project-info, tree-sitter, diagnostics) all continue to work
+because they are independent of the terminal layer.
+
+The `none' backend enables use on Windows native Emacs (which lacks
+PTY support) and also benefits users who prefer external terminal
+emulators over in-Emacs terminals."
   :type '(choice (const :tag "vterm" vterm)
-                 (const :tag "eat" eat))
+                 (const :tag "eat" eat)
+                 (const :tag "none (headless / external terminal)" none))
+  :group 'claude-code-ide)
+
+(defcustom claude-code-ide-headless-copy-to-kill-ring t
+  "When non-nil, copy the headless-mode launch command to the kill-ring.
+The command is shell-quoted for the current platform (POSIX exports
+on Unix, `set' commands on Windows native Emacs).  Only applies when
+`claude-code-ide-terminal-backend' is `none'."
+  :type 'boolean
   :group 'claude-code-ide)
 
 (defcustom claude-code-ide-no-flicker nil
@@ -453,14 +478,17 @@ cursor management, and process buffering for superior user experience."
     (unless (featurep 'vterm)
       (require 'vterm nil t))
     (unless (featurep 'vterm)
-      (user-error "The package vterm is not installed.  Please install the vterm package or change `claude-code-ide-terminal-backend' to 'eat")))
+      (user-error "The package vterm is not installed.  Please install the vterm package or change `claude-code-ide-terminal-backend' to 'eat or 'none")))
    ((eq claude-code-ide-terminal-backend 'eat)
     (unless (featurep 'eat)
       (require 'eat nil t))
     (unless (featurep 'eat)
-      (user-error "The package eat is not installed.  Please install the eat package or change `claude-code-ide-terminal-backend' to 'vterm")))
+      (user-error "The package eat is not installed.  Please install the eat package or change `claude-code-ide-terminal-backend' to 'vterm or 'none")))
+   ((eq claude-code-ide-terminal-backend 'none)
+    ;; Headless mode requires no Emacs terminal package.
+    nil)
    (t
-    (user-error "Invalid terminal backend: %s.  Valid options are 'vterm or 'eat" claude-code-ide-terminal-backend))))
+    (user-error "Invalid terminal backend: %s.  Valid options are 'vterm, 'eat, or 'none" claude-code-ide-terminal-backend))))
 
 (defun claude-code-ide--terminal-send-string (string)
   "Send STRING to the terminal in the current buffer."
@@ -470,6 +498,8 @@ cursor management, and process buffering for superior user experience."
    ((eq claude-code-ide-terminal-backend 'eat)
     (when eat-terminal
       (eat-term-send-string eat-terminal string)))
+   ((eq claude-code-ide-terminal-backend 'none)
+    (user-error "Headless mode: type directly in your external terminal"))
    (t
     (error "Unknown terminal backend: %s" claude-code-ide-terminal-backend))))
 
@@ -481,6 +511,8 @@ cursor management, and process buffering for superior user experience."
    ((eq claude-code-ide-terminal-backend 'eat)
     (when eat-terminal
       (eat-term-send-string eat-terminal "\e")))
+   ((eq claude-code-ide-terminal-backend 'none)
+    (user-error "Headless mode: type directly in your external terminal"))
    (t
     (error "Unknown terminal backend: %s" claude-code-ide-terminal-backend))))
 
@@ -492,6 +524,8 @@ cursor management, and process buffering for superior user experience."
    ((eq claude-code-ide-terminal-backend 'eat)
     (when eat-terminal
       (eat-term-send-string eat-terminal "\r")))
+   ((eq claude-code-ide-terminal-backend 'none)
+    (user-error "Headless mode: type directly in your external terminal"))
    (t
     (error "Unknown terminal backend: %s" claude-code-ide-terminal-backend))))
 
@@ -522,6 +556,9 @@ This function binds:
     ;; We use local-set-key to make it buffer-local
     (local-set-key (kbd "S-<return>") #'claude-code-ide-insert-newline)
     (local-set-key (kbd "C-<escape>") #'claude-code-ide-send-escape))
+   ((eq claude-code-ide-terminal-backend 'none)
+    ;; Headless mode has no in-Emacs terminal buffer to bind keys in.
+    nil)
    (t
     (error "Unknown terminal backend: %s" claude-code-ide-terminal-backend))))
 
@@ -538,6 +575,7 @@ This function binds:
   (pcase claude-code-ide-terminal-backend
     ('vterm #'vterm--window-adjust-process-window-size)
     ('eat #'eat--adjust-process-window-size)
+    ('none #'ignore)
     (_ (error "Unsupported terminal backend: %s" claude-code-ide-terminal-backend))))
 
 (defun claude-code-ide--terminal-scroll-mode-active-p ()
@@ -545,6 +583,7 @@ This function binds:
   (pcase claude-code-ide-terminal-backend
     ('vterm (bound-and-true-p vterm-copy-mode))
     ('eat (not (bound-and-true-p eat--semi-char-mode)))
+    ('none nil)
     (_ nil)))
 
 (defun claude-code-ide--session-buffer-p (buffer)
@@ -857,6 +896,123 @@ and args is a list of arguments."
     (cons (car parts) (cdr parts))))
 
 
+;;; Headless (`none') Backend Support
+
+(defun claude-code-ide--detect-shell-style ()
+  "Return a symbol indicating preferred shell style for export commands.
+Returns `cmd' on Windows native Emacs (cmd.exe), `posix' otherwise."
+  (if (eq system-type 'windows-nt)
+      'cmd
+    'posix))
+
+(defun claude-code-ide--format-headless-export-command (claude-cmd env-vars shell-style)
+  "Format ENV-VARS and CLAUDE-CMD into a single shell command string.
+SHELL-STYLE selects the formatting:
+- `posix' uses `export VAR=val' joined by ` && ' (bash, zsh, fish, sh).
+- `cmd'   uses `set \"VAR=val\"' joined by ` && ' (Windows cmd.exe).
+ENV-VARS is a list of \"VAR=value\" strings as built by
+`claude-code-ide--create-terminal-session'."
+  (pcase shell-style
+    ('posix
+     (concat
+      (mapconcat (lambda (kv) (concat "export " kv)) env-vars " && ")
+      " && "
+      claude-cmd))
+    ('cmd
+     (concat
+      (mapconcat (lambda (kv) (concat "set \"" kv "\"")) env-vars " && ")
+      " && "
+      claude-cmd))
+    (_
+     (error "Unknown shell style: %s" shell-style))))
+
+(defun claude-code-ide--format-headless-instructions (working-dir port claude-cmd env-vars)
+  "Format the user-facing headless instructions buffer content.
+WORKING-DIR is the project directory.  PORT is the WebSocket MCP port.
+CLAUDE-CMD is the constructed `claude' command line.  ENV-VARS is the
+list of \"VAR=value\" strings to be set in the user's terminal."
+  (let ((bash-block (claude-code-ide--format-headless-export-command
+                     claude-cmd env-vars 'posix))
+        (cmd-block  (claude-code-ide--format-headless-export-command
+                     claude-cmd env-vars 'cmd))
+        (paste-hint
+         (if claude-code-ide-headless-copy-to-kill-ring
+             "(The command for your platform has been copied to the kill-ring.\n   Paste it in your terminal with your shell's paste shortcut.)\n\n"
+           "")))
+    (format "Claude Code IDE -- Headless Mode
+================================
+
+The WebSocket MCP server is running inside Emacs on port %d for project:
+  %s
+
+Selection tracking, buffer tracking, ediff diffs, and the Emacs MCP
+tools (xref, imenu, project-info, tree-sitter, diagnostics) are all
+active and will work as long as this buffer is alive and `claude' is
+connected to the WebSocket server.
+
+To start Claude Code:
+
+  1. Open your preferred external terminal (Windows Terminal, wezterm,
+     iTerm, alacritty, tmux pane, etc.) in this directory:
+
+       %s
+
+  2. Run the command for your shell below.
+
+%sPOSIX shells (bash / zsh / fish / sh)
+-------------------------------------
+%s
+
+Windows cmd.exe
+---------------
+%s
+
+When you are done, kill THIS buffer to stop the MCP server and clean
+up the session.
+"
+            port
+            working-dir
+            working-dir
+            paste-hint
+            bash-block
+            cmd-block)))
+
+(defun claude-code-ide--create-headless-session (buffer-name working-dir port claude-cmd env-vars)
+  "Create a headless session display buffer.
+Instead of spawning a terminal inside Emacs, this function:
+1. Creates BUFFER-NAME and renders user-facing instructions describing
+   how to launch `claude' in an external terminal with the necessary
+   environment variables.
+2. Optionally copies a ready-to-paste shell command to the kill-ring,
+   formatted for the host platform's default shell style.
+3. Returns (BUFFER . nil) -- a nil process indicates that no Emacs
+   subprocess is associated with this session, so callers must guard
+   process-dependent code paths.
+
+WORKING-DIR is the project directory and becomes the buffer's
+`default-directory'.  PORT is the WebSocket MCP server port.
+CLAUDE-CMD is the constructed `claude' command line.  ENV-VARS is the
+list of \"VAR=value\" strings that the external `claude' process must
+inherit."
+  (let ((buffer (get-buffer-create buffer-name))
+        (shell-style (claude-code-ide--detect-shell-style)))
+    (with-current-buffer buffer
+      (let ((inhibit-read-only t))
+        (erase-buffer)
+        (insert (claude-code-ide--format-headless-instructions
+                 working-dir port claude-cmd env-vars)))
+      (setq buffer-read-only t)
+      (goto-char (point-min))
+      (setq-local default-directory working-dir))
+    ;; Make the platform-appropriate command instantly pasteable.
+    (when claude-code-ide-headless-copy-to-kill-ring
+      (kill-new (claude-code-ide--format-headless-export-command
+                 claude-cmd env-vars shell-style))
+      (claude-code-ide-log
+       "Headless mode: launch command copied to kill-ring (paste in your external terminal)"))
+    (cons buffer nil)))
+
+
 (defun claude-code-ide--create-terminal-session (buffer-name working-dir port continue resume session-id)
   "Create a new terminal session for Claude Code.
 BUFFER-NAME is the name for the terminal buffer.
@@ -936,6 +1092,12 @@ Signals an error if terminal fails to initialize."
               (error "Failed to create eat process.  Please ensure eat is properly installed"))
             (cons buffer process)))))
 
+     ;; none (headless) backend -- no in-Emacs terminal; user runs
+     ;; `claude' in an external terminal with env vars set.
+     ((eq claude-code-ide-terminal-backend 'none)
+      (claude-code-ide--create-headless-session
+       buffer-name working-dir port claude-cmd env-vars))
+
      (t
       (error "Unknown terminal backend: %s" claude-code-ide-terminal-backend)))))
 
@@ -984,23 +1146,28 @@ This function handles:
                      (process (cdr buffer-and-process)))
                 ;; Notify MCP tools server about new session with session info
                 (claude-code-ide-mcp-server-session-started session-id working-dir buffer)
-                (claude-code-ide--set-process process working-dir)
+                ;; Headless ('none) backend has no Emacs-managed process.
+                ;; In that case the WebSocket disconnect or buffer kill drive
+                ;; cleanup instead of a process sentinel.
+                (when process
+                  (claude-code-ide--set-process process working-dir))
                 ;; Store session ID for cleanup
                 (puthash working-dir session-id claude-code-ide--session-ids)
                 ;; Set up process sentinel to clean up when Claude exits
-                (set-process-sentinel process
-                                      (lambda (_proc event)
-                                        ;; Check for abnormal exit with error code
-                                        (when (string-match "exited abnormally with code \\([0-9]+\\)" event)
-                                          (let ((exit-code (match-string 1 event)))
-                                            (claude-code-ide-debug "Claude process exited with code %s, event: %s"
-                                                                   exit-code event)
-                                            (message "Claude exited with error code %s" exit-code)))
-                                        (when (or (string-match "finished" event)
-                                                  (string-match "exited" event)
-                                                  (string-match "killed" event)
-                                                  (string-match "terminated" event))
-                                          (claude-code-ide--cleanup-on-exit working-dir))))
+                (when process
+                  (set-process-sentinel process
+                                        (lambda (_proc event)
+                                          ;; Check for abnormal exit with error code
+                                          (when (string-match "exited abnormally with code \\([0-9]+\\)" event)
+                                            (let ((exit-code (match-string 1 event)))
+                                              (claude-code-ide-debug "Claude process exited with code %s, event: %s"
+                                                                     exit-code event)
+                                              (message "Claude exited with error code %s" exit-code)))
+                                          (when (or (string-match "finished" event)
+                                                    (string-match "exited" event)
+                                                    (string-match "killed" event)
+                                                    (string-match "terminated" event))
+                                            (claude-code-ide--cleanup-on-exit working-dir)))))
                 ;; Also add buffer kill hook as a backup
                 (with-current-buffer buffer
                   (add-hook 'kill-buffer-hook
@@ -1021,7 +1188,11 @@ This function handles:
                               nil t))
                    ((eq claude-code-ide-terminal-backend 'eat)
                     ;; eat uses kill-buffer-on-exit variable
-                    (setq-local eat-kill-buffer-on-exit t))))
+                    (setq-local eat-kill-buffer-on-exit t))
+                   ;; 'none has no terminal-specific exit hook to set;
+                   ;; cleanup is driven by kill-buffer-hook above and by
+                   ;; the WebSocket server's own disconnect handling.
+                   ))
                 ;; Stabilization period for terminal layout initialization
                 (sleep-for claude-code-ide-terminal-initialization-delay)
                 ;; Display the buffer in a side window
