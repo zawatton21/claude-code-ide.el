@@ -248,6 +248,29 @@ on Unix, `set' commands on Windows native Emacs).  Only applies when
   :type 'boolean
   :group 'claude-code-ide)
 
+(defcustom claude-code-ide-headless-shell-style nil
+  "Override the auto-detected shell style for headless mode.
+When nil (the default), `claude-code-ide--detect-shell-style'
+chooses based on `system-type': `cmd' on `windows-nt', `posix'
+elsewhere.
+
+Set this to one of `posix', `cmd', or `powershell' to force a
+specific shell style.  This affects which form is copied to the
+kill-ring; the headless instructions buffer always shows all
+three forms regardless of this setting.
+
+`powershell' wraps the `cmd.exe' form in `cmd /c \\='...\\='', which
+is the most reliable way to launch `claude' from a PowerShell
+prompt because the embedded JSON arguments in the `claude'
+command rely on `cmd.exe' / POSIX double-quote escaping that
+PowerShell does not implement natively.  Only applies when
+`claude-code-ide-terminal-backend' is `none'."
+  :type '(choice (const :tag "Auto-detect from system-type" nil)
+                 (const :tag "POSIX shell (bash/zsh/fish/sh)" posix)
+                 (const :tag "Windows cmd.exe" cmd)
+                 (const :tag "PowerShell (via cmd /c wrapper)" powershell))
+  :group 'claude-code-ide)
+
 (defcustom claude-code-ide-no-flicker nil
   "Enable Claude Code's flicker-free terminal renderer.
 When non-nil, sets CLAUDE_CODE_NO_FLICKER=1 which activates an
@@ -900,16 +923,28 @@ and args is a list of arguments."
 
 (defun claude-code-ide--detect-shell-style ()
   "Return a symbol indicating preferred shell style for export commands.
-Returns `cmd' on Windows native Emacs (cmd.exe), `posix' otherwise."
-  (if (eq system-type 'windows-nt)
-      'cmd
-    'posix))
+If `claude-code-ide-headless-shell-style' is non-nil, return that
+value verbatim.  Otherwise auto-detect: `cmd' on Windows native
+Emacs (cmd.exe), `posix' on every other platform."
+  (or claude-code-ide-headless-shell-style
+      (if (eq system-type 'windows-nt)
+          'cmd
+        'posix)))
 
 (defun claude-code-ide--format-headless-export-command (claude-cmd env-vars shell-style)
   "Format ENV-VARS and CLAUDE-CMD into a single shell command string.
 SHELL-STYLE selects the formatting:
 - `posix' uses `export VAR=val' joined by ` && ' (bash, zsh, fish, sh).
 - `cmd'   uses `set \"VAR=val\"' joined by ` && ' (Windows cmd.exe).
+- `powershell' wraps the `cmd' form in `cmd /c \\='...\\=''.  This works
+  because the embedded JSON arguments in the `claude' command line
+  rely on POSIX/cmd.exe double-quote escape semantics (`\\\"...\\\"')
+  that PowerShell does not implement natively, so the most reliable
+  approach is to delegate parsing to a `cmd.exe' subshell launched
+  by PowerShell.  The single-quoted PowerShell wrapper string is
+  literal (no interpolation, no escapes), which lets the embedded
+  double-quoted cmd command pass through verbatim.
+
 ENV-VARS is a list of \"VAR=value\" strings as built by
 `claude-code-ide--create-terminal-session'."
   (pcase shell-style
@@ -923,6 +958,11 @@ ENV-VARS is a list of \"VAR=value\" strings as built by
       (mapconcat (lambda (kv) (concat "set \"" kv "\"")) env-vars " && ")
       " && "
       claude-cmd))
+    ('powershell
+     (concat
+      "cmd /c '"
+      (claude-code-ide--format-headless-export-command claude-cmd env-vars 'cmd)
+      "'"))
     (_
      (error "Unknown shell style: %s" shell-style))))
 
@@ -931,10 +971,12 @@ ENV-VARS is a list of \"VAR=value\" strings as built by
 WORKING-DIR is the project directory.  PORT is the WebSocket MCP port.
 CLAUDE-CMD is the constructed `claude' command line.  ENV-VARS is the
 list of \"VAR=value\" strings to be set in the user's terminal."
-  (let ((bash-block (claude-code-ide--format-headless-export-command
-                     claude-cmd env-vars 'posix))
-        (cmd-block  (claude-code-ide--format-headless-export-command
-                     claude-cmd env-vars 'cmd))
+  (let ((bash-block       (claude-code-ide--format-headless-export-command
+                           claude-cmd env-vars 'posix))
+        (cmd-block        (claude-code-ide--format-headless-export-command
+                           claude-cmd env-vars 'cmd))
+        (powershell-block (claude-code-ide--format-headless-export-command
+                           claude-cmd env-vars 'powershell))
         (paste-hint
          (if claude-code-ide-headless-copy-to-kill-ring
              "(The command for your platform has been copied to the kill-ring.\n   Paste it in your terminal with your shell's paste shortcut.)\n\n"
@@ -967,6 +1009,14 @@ Windows cmd.exe
 ---------------
 %s
 
+PowerShell (pwsh)
+-----------------
+Note: this wraps the cmd.exe form in `cmd /c \\='...\\=''.  PowerShell's
+native double-quote parser does not understand the JSON \\\"escape\\\"
+syntax used in the claude command line, so we delegate to cmd.exe.
+
+%s
+
 When you are done, kill THIS buffer to stop the MCP server and clean
 up the session.
 "
@@ -975,7 +1025,8 @@ up the session.
             working-dir
             paste-hint
             bash-block
-            cmd-block)))
+            cmd-block
+            powershell-block)))
 
 (defun claude-code-ide--create-headless-session (buffer-name working-dir port claude-cmd env-vars)
   "Create a headless session display buffer.
