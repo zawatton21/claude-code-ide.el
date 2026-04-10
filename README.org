@@ -16,7 +16,7 @@ Claude Code IDE for Emacs provides native integration with Claude Code CLI throu
 ** Features
 
 - Automatic project detection and session management
-- Terminal integration with full color support using =vterm= or =eat=
+- Terminal integration with full color support using =vterm= or =eat= (or run =claude= in an external terminal via the =none= headless backend, which is the only option on Windows native Emacs)
 - MCP protocol implementation for IDE integration
 - Tool support for file operations, editor state, and workspace info
 - Extensible MCP tools server for accessing Emacs commands (xrefs, tree-sitter, project info, e.g.)
@@ -73,7 +73,9 @@ This deep integration means Claude Code understands your project context and can
 
 - Emacs 28.1 or higher
 - Claude Code CLI installed and available in PATH
-- =vterm= or =eat= package (for terminal support)
+- =vterm= or =eat= package (for in-Emacs terminal support).  Not
+  required when using the =none= headless backend, which is also the
+  only supported mode on Windows native Emacs (no PTY available).
 
 ** Installing Claude Code CLI
 
@@ -190,7 +192,8 @@ This allows you to refine Claude's suggestions before they're applied, ensuring 
 | ~claude-code-ide-cli-debug~                     | Enable CLI debug mode (-d flag)             | ~nil~                                  |
 | ~claude-code-ide-cli-extra-flags~               | Additional CLI flags (e.g. "--model")       | ~""~                                   |
 | ~claude-code-ide-debug~                         | Enable debug logging                        | ~nil~                                  |
-| ~claude-code-ide-terminal-backend~              | Terminal backend (vterm or eat)             | ~'vterm~                               |
+| ~claude-code-ide-terminal-backend~              | Terminal backend (=vterm=, =eat=, or =none=) | ~'vterm~                               |
+| ~claude-code-ide-headless-copy-to-kill-ring~    | Copy headless launch command to kill-ring   | ~t~                                    |
 | ~claude-code-ide-vterm-anti-flicker~            | Enable vterm flicker reduction              | ~t~                                    |
 | ~claude-code-ide-vterm-render-delay~            | vterm render batching delay (seconds)       | ~0.005~                                |
 | ~claude-code-ide-terminal-initialization-delay~ | Initialization delay for terminals          | ~0.1~                                  |
@@ -252,7 +255,7 @@ Or, if you'd prefer to use a regular window:
 
 *** Terminal Backend Configuration
 
-Claude Code IDE supports both =vterm= and =eat= as terminal backends. By default, it uses =vterm=, but you can switch to =eat= if preferred:
+Claude Code IDE supports three terminal backends: =vterm=, =eat=, and =none=. By default, it uses =vterm=:
 
 #+begin_src emacs-lisp
 ;; Use eat instead of vterm
@@ -260,9 +263,37 @@ Claude Code IDE supports both =vterm= and =eat= as terminal backends. By default
 
 ;; Or switch back to vterm (default)
 (setq claude-code-ide-terminal-backend 'vterm)
+
+;; Or run claude in an external terminal (headless mode)
+(setq claude-code-ide-terminal-backend 'none)
 #+end_src
 
-The =eat= backend is a pure Elisp terminal emulator that may work better in some environments where =vterm= compilation is problematic. Both backends provide full terminal functionality including color support and special key handling.
+The =vterm= backend is the default and provides a fully-featured terminal emulator. The =eat= backend is a pure Elisp alternative that may work better in some environments where =vterm= compilation is problematic. Both backends provide full terminal functionality including color support and special key handling, but both require pseudo terminal (PTY) support, which is unavailable on Windows native Emacs.
+
+**** Headless Mode (=none= backend)
+
+The =none= backend does not spawn a terminal inside Emacs. Instead, calling =M-x claude-code-ide=:
+
+1. Starts the WebSocket MCP server inside Emacs as usual.
+2. Opens a read-only =*claude-code[<project>]*= instructions buffer that displays the working directory, MCP port, and the exact shell command (in both POSIX and Windows =cmd.exe= form) needed to launch =claude= externally.
+3. Copies the platform-appropriate launch command to the kill-ring so it can be pasted directly into your external terminal.
+
+You then run =claude= in your preferred external terminal — Windows Terminal, wezterm, iTerm, alacritty, a tmux pane, or anything else — with the necessary environment variables set. The selection tracking, buffer tracking, ediff diffs, and the Emacs MCP tools (xref, imenu, project-info, tree-sitter) and diagnostics all continue to work transparently because they hook into Emacs and a separate WebSocket/HTTP channel rather than the terminal buffer.
+
+Killing the instructions buffer stops the MCP server and cleans up the session.
+
+This backend is useful in two situations:
+
+- *Windows native Emacs*: =vterm= and =eat= both depend on PTY, which Windows native Emacs lacks. Headless mode is the only working option there.
+- *External terminal preference*: Users on Linux and macOS who prefer running =claude= in a dedicated external terminal, tmux pane, or graphical terminal emulator can use headless mode to keep the Emacs side as a pure MCP/IDE bridge without an in-Emacs terminal buffer.
+
+Headless mode requires no third-party Elisp package — neither =vterm= nor =eat= needs to be installed.
+
+By default, the launch command is copied to the kill-ring. Disable that behaviour with:
+
+#+begin_src emacs-lisp
+(setq claude-code-ide-headless-copy-to-kill-ring nil)
+#+end_src
 
 **** Flicker-Free Renderer (Experimental)
 
@@ -314,7 +345,7 @@ Claude Code IDE adds custom keybindings to the terminal for easier interaction:
 | =M-RET=      | =claude-code-ide-insert-newline= | Insert a newline in the prompt       |
 | =C-<escape>= | =claude-code-ide-send-escape=    | Send escape key to cancel operations |
 
-These keybindings are automatically set up for both =vterm= and =eat= backends and only apply within Claude Code terminal buffers.
+These keybindings are automatically set up for both =vterm= and =eat= backends and only apply within Claude Code terminal buffers. They are not used by the =none= headless backend, since input goes directly to the external terminal.
 
 **** Terminal Reflow Glitch Prevention (Temporary)
 
